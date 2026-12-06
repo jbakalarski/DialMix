@@ -27,10 +27,12 @@ public sealed class WindowsAudioEngine : IAudioEngine
     private readonly Dictionary<string, AudioTargetInfo> _known = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, (AudioSessionControl Session, IAudioSessionEventsHandler Handler)> _sessionSubscriptions = [];
     private readonly object _sync = new();
+    private readonly ILogger<WindowsAudioEngine> _logger;
     public event EventHandler<VolumeChange>? Changed;
 
-    public WindowsAudioEngine()
+    public WindowsAudioEngine(ILogger<WindowsAudioEngine> logger)
     {
+        _logger = logger;
         _enumerator.RegisterEndpointNotificationCallback(new EndpointNotifications(this));
     }
 
@@ -38,24 +40,39 @@ public sealed class WindowsAudioEngine : IAudioEngine
     {
         var result = new List<AudioTargetInfo>
         {
-            ReadEndpoint("system", DataFlow.Render, "System volume")
+            ReadDefaultEndpoint("system", DataFlow.Render, "System volume", TargetType.System)
         };
-        foreach (var endpoint in _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-            result.Add(ReadEndpoint(endpoint.ID, endpoint));
-        foreach (var endpoint in _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
-            result.Add(ReadEndpoint(endpoint.ID, endpoint));
+
+        AddEndpoints(result, DataFlow.Render);
+        AddEndpoints(result, DataFlow.Capture);
         foreach (var session in Sessions()) result.Add(session);
         result.Add(GetActiveApplicationTarget());
         lock (_sync) { _known.Clear(); foreach (var item in result) _known[item.Id] = item; }
         return result;
     }
 
+    private void AddEndpoints(List<AudioTargetInfo> result, DataFlow flow)
+    {
+        try
+        {
+            foreach (var endpoint in _enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active))
+            {
+                try { result.Add(ReadEndpoint(endpoint.ID, endpoint)); }
+                catch (Exception exception) { _logger.LogWarning(exception, "Unable to read {Flow} audio endpoint {EndpointId}.", flow, endpoint.ID); }
+                finally { endpoint.Dispose(); }
+            }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Unable to enumerate {Flow} audio endpoints.", flow);
+        }
+    }
+
     public AudioTargetInfo? Get(string id)
     {
         if (id.Equals("system", StringComparison.OrdinalIgnoreCase))
         {
-            using var endpoint = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            return ReadEndpoint(id, endpoint) with { Name = "System volume", Type = TargetType.System };
+            return ReadDefaultEndpoint(id, DataFlow.Render, "System volume", TargetType.System);
         }
 
         if (id.Equals(ActiveApplicationId, StringComparison.OrdinalIgnoreCase)) return GetActiveApplicationTarget();
@@ -109,32 +126,66 @@ public sealed class WindowsAudioEngine : IAudioEngine
     private AudioTargetInfo ReadEndpoint(string id, DataFlow flow, string name) { using var endpoint = _enumerator.GetDefaultAudioEndpoint(flow, Role.Multimedia); return ReadEndpoint(id, endpoint) with { Name = name, Type = flow == DataFlow.Capture ? TargetType.InputDevice : TargetType.System }; }
     private static AudioTargetInfo ReadEndpoint(string id, MMDevice endpoint) => new(id, endpoint.FriendlyName, endpoint.DataFlow == DataFlow.Capture ? TargetType.InputDevice : TargetType.OutputDevice, endpoint.AudioEndpointVolume.MasterVolumeLevelScalar, endpoint.AudioEndpointVolume.Mute, endpoint.State == DeviceState.Active);
 
-    private IEnumerable<AudioTargetInfo> Sessions()
+    private AudioTargetInfo ReadDefaultEndpoint(string id, DataFlow flow, string name, TargetType type)
     {
-        using var endpoint = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        var sessions = endpoint.AudioSessionManager.Sessions;
-        for (var i = 0; i < sessions.Count; i++)
+        try
         {
-            var session = sessions[i];
-            var pid = (int)session.GetProcessID;
-            if (pid == 0) continue;
-            string name; try { name = Process.GetProcessById(pid).ProcessName; } catch { continue; }
-            lock (_sync)
+            using var endpoint = _enumerator.GetDefaultAudioEndpoint(flow, Role.Multimedia);
+            return ReadEndpoint(id, endpoint) with { Name = name, Type = type };
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Unable to read the default {Flow} audio endpoint.", flow);
+            return new AudioTargetInfo(id, name, type, 0, false, false);
+        }
+    }
+
+    private IReadOnlyList<AudioTargetInfo> Sessions()
+    {
+        var result = new List<AudioTargetInfo>();
+        MMDevice? endpoint = null;
+        try
+        {
+            endpoint = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var sessions = endpoint.AudioSessionManager.Sessions;
+            for (var i = 0; i < sessions.Count; i++)
             {
-                if (!_sessionSubscriptions.ContainsKey(pid))
+                AudioSessionControl? session = null;
+                var ownsSession = true;
+                try
                 {
-                    var handler = new SessionEvents(pid, this);
-                    session.RegisterEventClient(handler);
-                    _sessionSubscriptions[pid] = (session, handler);
+                    session = sessions[i];
+                    var pid = (int)session.GetProcessID;
+                    if (pid == 0) { session.Dispose(); continue; }
+                    string name; try { name = Process.GetProcessById(pid).ProcessName; } catch { session.Dispose(); continue; }
+                    lock (_sync)
+                    {
+                        if (!_sessionSubscriptions.ContainsKey(pid))
+                        {
+                            var handler = new SessionEvents(pid, this);
+                            session.RegisterEventClient(handler);
+                            _sessionSubscriptions[pid] = (session, handler);
+                            ownsSession = false;
+                        }
+                        else
+                        {
+                            session.Dispose();
+                            session = _sessionSubscriptions[pid].Session;
+                            ownsSession = false;
+                        }
+                    }
+                    result.Add(new AudioTargetInfo($"app:{pid}", name, TargetType.Application, session.SimpleAudioVolume.Volume, session.SimpleAudioVolume.Mute, true, name, ReadApplicationIcon(pid)));
                 }
-                else
+                catch (Exception exception)
                 {
-                    session.Dispose();
-                    session = _sessionSubscriptions[pid].Session;
+                    if (ownsSession) session?.Dispose();
+                    _logger.LogWarning(exception, "Unable to read an application audio session.");
                 }
             }
-            yield return new AudioTargetInfo($"app:{pid}", name, TargetType.Application, session.SimpleAudioVolume.Volume, session.SimpleAudioVolume.Mute, true, name, ReadApplicationIcon(pid));
         }
+        catch (Exception exception) { _logger.LogWarning(exception, "Unable to enumerate application audio sessions."); }
+        finally { endpoint?.Dispose(); }
+        return result;
     }
 
     private static string? ReadApplicationIcon(int pid)
@@ -154,7 +205,20 @@ public sealed class WindowsAudioEngine : IAudioEngine
         catch { return null; }
     }
 
-    private bool TryEndpoint(string id, out MMDevice endpoint) { endpoint = _enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active).FirstOrDefault(x => x.ID.Equals(id, StringComparison.OrdinalIgnoreCase))!; return endpoint is not null; }
+    private bool TryEndpoint(string id, out MMDevice endpoint)
+    {
+        endpoint = null!;
+        try
+        {
+            endpoint = _enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active).FirstOrDefault(x => x.ID.Equals(id, StringComparison.OrdinalIgnoreCase))!;
+            return endpoint is not null;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Unable to resolve audio endpoint {EndpointId}.", id);
+            return false;
+        }
+    }
     private bool TrySession(string id, out AudioSessionControl session)
     {
         session = null!;
@@ -168,27 +232,43 @@ public sealed class WindowsAudioEngine : IAudioEngine
     private bool TrySession(int pid, out AudioSessionControl session)
     {
         session = null!;
-        using var endpoint = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        var sessions = endpoint.AudioSessionManager.Sessions;
-        for (var i = 0; i < sessions.Count; i++)
-            if (sessions[i].GetProcessID == pid) { session = sessions[i]; return true; }
-        return false;
+        try
+        {
+            using var endpoint = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var sessions = endpoint.AudioSessionManager.Sessions;
+            for (var i = 0; i < sessions.Count; i++)
+                if (sessions[i].GetProcessID == pid) { session = sessions[i]; return true; }
+            return false;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Unable to resolve audio session for process {ProcessId}.", pid);
+            return false;
+        }
     }
 
     private AudioTargetInfo GetActiveApplicationTarget()
     {
-        var pid = GetFullscreenProcessId();
-        if (pid == 0 || !TrySession(pid, out var session))
-            return new AudioTargetInfo(ActiveApplicationId, "Current full-screen application", TargetType.ActiveApplication, 0, false, false);
-
-        using (session)
+        try
         {
-            try
+            var pid = GetFullscreenProcessId();
+            if (pid == 0 || !TrySession(pid, out var session))
+                return new AudioTargetInfo(ActiveApplicationId, "Current full-screen application", TargetType.ActiveApplication, 0, false, false);
+
+            using (session)
             {
-                var name = Process.GetProcessById(pid).ProcessName;
-                return new AudioTargetInfo(ActiveApplicationId, name, TargetType.ActiveApplication, session.SimpleAudioVolume.Volume, session.SimpleAudioVolume.Mute, true, name, ReadApplicationIcon(pid));
+                try
+                {
+                    var name = Process.GetProcessById(pid).ProcessName;
+                    return new AudioTargetInfo(ActiveApplicationId, name, TargetType.ActiveApplication, session.SimpleAudioVolume.Volume, session.SimpleAudioVolume.Mute, true, name, ReadApplicationIcon(pid));
+                }
+                catch { return new AudioTargetInfo(ActiveApplicationId, "Current full-screen application", TargetType.ActiveApplication, 0, false, false); }
             }
-            catch { return new AudioTargetInfo(ActiveApplicationId, "Current full-screen application", TargetType.ActiveApplication, 0, false, false); }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Unable to read the active application audio target.");
+            return new AudioTargetInfo(ActiveApplicationId, "Current full-screen application", TargetType.ActiveApplication, 0, false, false);
         }
     }
 
