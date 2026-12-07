@@ -24,3 +24,5 @@ git push origin main v1.2.0
 ```
 
 The workflow verifies that the plugin manifest version matches the tag, builds and validates the package, generates notes since the previous version tag, and creates a draft named `DialMix v1.2.0`. Review the generated notes and package, then publish the draft manually on GitHub.
+
+To rebuild an existing tag, open **Actions → Build and draft release → Run workflow**, select the `main` branch, and enter the tag in the `release_tag` field, for example `v1.2.0`. The workflow checks out that tag and creates or updates its draft release without moving the tag.

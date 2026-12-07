@@ -2,14 +2,24 @@ name: Build and draft release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Version tag to package, for example v1.2.0
+        required: true
+        type: string
 permissions:
   contents: write
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '8.x' }
       - uses: actions/setup-node@v4
@@ -32,15 +42,15 @@ jobs:
           if (-not $manifest.UUID) { throw 'Plugin manifest UUID is missing' }
           if (-not $manifest.Nodejs.Version) { throw 'Plugin manifest Nodejs.Version is missing' }
           if (-not $manifest.Actions[0].States) { throw 'Plugin action States are missing' }
-          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $tagVersion = $env:RELEASE_TAG -replace '^v', ''
           if ($manifest.Version -ne $tagVersion) {
-            throw "Plugin version $($manifest.Version) does not match release tag $env:GITHUB_REF_NAME"
+            throw "Plugin version $($manifest.Version) does not match release tag $env:RELEASE_TAG"
           }
           Remove-Item -LiteralPath $extractPath -Recurse -Force
       - name: Generate release notes
         shell: pwsh
         run: |
-          $currentTag = $env:GITHUB_REF_NAME
+          $currentTag = $env:RELEASE_TAG
           $previous = @(git tag --sort=-version:refname |
             Where-Object { $_ -ne $currentTag -and $_ -match '^v\d+\.\d+\.\d+$' } |
             Select-Object -First 1)
@@ -78,7 +88,7 @@ jobs:
           "RELEASE_NAME=DialMix $currentTag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: ${{ env.RELEASE_NAME }}
           body_path: release-notes.md
           draft: true
