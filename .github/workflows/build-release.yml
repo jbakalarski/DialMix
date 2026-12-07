@@ -105,10 +105,16 @@ jobs:
           }
           $releaseTag = $env:RELEASE_TAG
           $repository = $env:GITHUB_REPOSITORY
-          $release = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/$repository/releases/tags/$releaseTag" `
+          $releases = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$repository/releases?per_page=100" `
             -Headers $headers `
             -Method Get
+          $release = @($releases |
+            Where-Object { $_.tag_name -eq $releaseTag } |
+            Select-Object -First 1)
+          if (-not $release) {
+            throw "No GitHub release found for tag $releaseTag"
+          }
           $body = Get-Content -Raw -LiteralPath 'release-notes.md'
           $payload = @{
             tag_name = $releaseTag
