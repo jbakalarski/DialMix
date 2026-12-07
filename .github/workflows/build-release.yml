@@ -86,14 +86,7 @@ jobs:
           @("# DialMix $currentTag", '', '## Changes', '', $notes) |
             Out-File release-notes.md -Encoding utf8
           "RELEASE_NAME=DialMix $currentTag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: ${{ env.RELEASE_NAME }}
-          body_path: release-notes.md
-          draft: true
-          files: dist/DialMix.streamDeckPlugin
-      - name: Ensure draft metadata
+      - name: Create draft release
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -105,16 +98,6 @@ jobs:
           }
           $releaseTag = $env:RELEASE_TAG
           $repository = $env:GITHUB_REPOSITORY
-          $releases = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/$repository/releases?per_page=100" `
-            -Headers $headers `
-            -Method Get
-          $release = @($releases |
-            Where-Object { $_.tag_name -eq $releaseTag } |
-            Select-Object -First 1)
-          if (-not $release) {
-            throw "No GitHub release found for tag $releaseTag"
-          }
           $body = Get-Content -Raw -LiteralPath 'release-notes.md'
           $payload = @{
             tag_name = $releaseTag
@@ -124,9 +107,18 @@ jobs:
             draft = $true
             prerelease = $false
           } | ConvertTo-Json -Depth 4
-          Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/$repository/releases/$($release.id)" `
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$repository/releases" `
             -Headers $headers `
-            -Method Patch `
+            -Method Post `
             -ContentType 'application/json' `
-            -Body $payload | Out-Null
+            -Body $payload
+          $assetPath = Join-Path $PWD 'dist/DialMix.streamDeckPlugin'
+          $uploadUri = $release.upload_url -replace '\{\?name,label\}$', ''
+          $uploadUri = "$uploadUri?name=DialMix.streamDeckPlugin"
+          Invoke-RestMethod `
+            -Uri $uploadUri `
+            -Headers $headers `
+            -Method Post `
+            -ContentType 'application/octet-stream' `
+            -InFile $assetPath | Out-Null
