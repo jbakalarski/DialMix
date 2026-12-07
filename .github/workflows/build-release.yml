@@ -1,8 +1,7 @@
 name: Build and draft release
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags: ['v*']
 permissions:
   contents: write
 jobs:
@@ -33,16 +32,23 @@ jobs:
           if (-not $manifest.UUID) { throw 'Plugin manifest UUID is missing' }
           if (-not $manifest.Nodejs.Version) { throw 'Plugin manifest Nodejs.Version is missing' }
           if (-not $manifest.Actions[0].States) { throw 'Plugin action States are missing' }
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($manifest.Version -ne $tagVersion) {
+            throw "Plugin version $($manifest.Version) does not match release tag $env:GITHUB_REF_NAME"
+          }
           Remove-Item -LiteralPath $extractPath -Recurse -Force
       - name: Generate release notes
         shell: pwsh
         run: |
-          $previous = git describe --tags --abbrev=0 2>$null
+          $currentTag = $env:GITHUB_REF_NAME
+          $previous = @(git tag --sort=-version:refname |
+            Where-Object { $_ -ne $currentTag -and $_ -match '^v\d+\.\d+\.\d+$' } |
+            Select-Object -First 1)
           $logFormat = '%s%x1f%b%x1e'
           if ($previous) {
-            $rawCommits = @(git log "$previous..HEAD" --pretty=format:$logFormat) -join "`n"
+            $rawCommits = @(git log "$previous..$currentTag" --pretty=format:$logFormat) -join "`n"
           } else {
-            $rawCommits = @(git log --pretty=format:$logFormat) -join "`n"
+            $rawCommits = @(git log "$currentTag" --pretty=format:$logFormat) -join "`n"
           }
 
           $notes = [System.Collections.Generic.List[string]]::new()
@@ -67,12 +73,12 @@ jobs:
             $notes.Add('  - No additional description provided.')
           }
 
-          $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
-          @("# DialMix Development Build — $date", '', '## Changes', '', $notes) |
+          @("# DialMix $currentTag", '', '## Changes', '', $notes) |
             Out-File release-notes.md -Encoding utf8
-          "RELEASE_NAME=DialMix Development Build — $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_NAME=DialMix $currentTag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
           name: ${{ env.RELEASE_NAME }}
           body_path: release-notes.md
           draft: true
