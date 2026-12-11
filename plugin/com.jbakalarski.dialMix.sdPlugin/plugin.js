@@ -17,8 +17,8 @@ const DEFAULTS = {
   backgroundColor: '#000000'
 };
 const icons = {
-  Application: fs.readFileSync(path.join(__dirname, 'images', 'targets', 'app-window.svg'), 'utf8'),
-  ActiveApplication: fs.readFileSync(path.join(__dirname, 'images', 'targets', 'app-window.svg'), 'utf8'),
+  Application: fs.readFileSync(path.join(__dirname, 'images', 'dialmix.svg'), 'utf8'),
+  ActiveApplication: fs.readFileSync(path.join(__dirname, 'images', 'dialmix.svg'), 'utf8'),
   InputDevice: fs.readFileSync(path.join(__dirname, 'images', 'targets', 'microphone.svg'), 'utf8'),
   default: fs.readFileSync(path.join(__dirname, 'images', 'targets', 'volume.svg'), 'utf8')
 };
