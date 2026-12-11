@@ -24,6 +24,28 @@ jobs:
         with: { dotnet-version: '8.x' }
       - uses: actions/setup-node@v4
         with: { node-version: '20' }
+      - name: Synchronize versions from release tag
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release tag must use the vX.Y.Z format: $env:RELEASE_TAG"
+          }
+
+          npm version $version --no-git-tag-version --allow-same-version
+
+          $manifestPath = Join-Path $PWD 'plugin/com.jbakalarski.dialMix.sdPlugin/manifest.json'
+          $manifest = Get-Content -Raw -LiteralPath $manifestPath
+          $updatedManifest = [regex]::Replace($manifest, '("Version"\s*:\s*")[^"]+(")', {
+            param($match)
+            $match.Groups[1].Value + $version + $match.Groups[2].Value
+          }, 1)
+          if ($updatedManifest -eq $manifest) {
+            throw 'Plugin manifest version field was not found'
+          }
+          Set-Content -LiteralPath $manifestPath -Value $updatedManifest -Encoding utf8 -NoNewline
+
+          "RELEASE_VERSION=$version" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: dotnet publish src/DialMix/DialMix.csproj -c Release -o artifacts/DialMix
       - run: npm ci
       - run: npm test
